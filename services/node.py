@@ -116,6 +116,14 @@ def generate_mount_options(readonly: bool, mount_flags) -> str:
     return ",".join(mount_options)
 
 
+def mount_is_readonly(options: str) -> bool:
+    """
+    Tells whether a comma-separated mount option string is read-only.
+    The last of ro/rw wins, as it does for mount.
+    """
+    return [opt for opt in options.split(",") if opt in ("ro", "rw")][-1] == "ro"
+
+
 class NodeServicer(csi_pb2_grpc.NodeServicer):
     """
     Provides NodeService implementation
@@ -287,10 +295,12 @@ class NodeServicer(csi_pb2_grpc.NodeServicer):
                          already mounted at {volume_mount_info['target']}"""
                     )
 
-                if (
-                        request.volume_capability.mount.mount_flags
-                        and volume_mount_info["options"] != mount_options
-                ):
+                # Only ro/rw can be compared: the kernel reorders, adds and
+                # drops options, so the string in /proc/mounts never matches
+                # the one passed to mount.
+                if mount_is_readonly(
+                        volume_mount_info["options"]
+                ) != mount_is_readonly(mount_options):
                     logger.error(
                         """Volume %s is already mounted with %s""",
                         request.volume_id,
@@ -362,16 +372,26 @@ class NodeServicer(csi_pb2_grpc.NodeServicer):
 
         target_path = Path(request.target_path)
 
-        if not target_path.exists():
-            if request.volume_capability.WhichOneof("access_type") == "block":
-                logger.debug("The requested PV is a raw block device, creating a device file via mknod")
-                device_number = os.stat(f"/dev/storpool-byid/{request.volume_id}").st_rdev
-                logger.debug(f"Obtained device number {device_number}")
-                os.mknod(path=target_path, mode=stat.S_IFBLK | 0o660, device=device_number)
-                logger.debug("Changing ownership of device file")
-                os.chown(path=target_path, uid=0, gid=grp.getgrnam("disk").gr_gid)
-                return csi_pb2.NodePublishVolumeResponse()
+        if request.volume_capability.WhichOneof("access_type") == "block":
+            device_number = os.stat(f"/dev/storpool-byid/{request.volume_id}").st_rdev
+            logger.debug(f"Obtained device number {device_number}")
 
+            if target_path.is_block_device():
+                if target_path.stat().st_rdev == device_number:
+                    logger.debug("Volume %s is already published", request.volume_id)
+                    return csi_pb2.NodePublishVolumeResponse()
+
+                # The file outlives a reboot, the device number may not.
+                logger.debug("Device file points to another device, recreating it")
+                target_path.unlink()
+
+            logger.debug("The requested PV is a raw block device, creating a device file via mknod")
+            os.mknod(path=target_path, mode=stat.S_IFBLK | 0o660, device=device_number)
+            logger.debug("Changing ownership of device file")
+            os.chown(path=target_path, uid=0, gid=grp.getgrnam("disk").gr_gid)
+            return csi_pb2.NodePublishVolumeResponse()
+
+        if not target_path.exists():
             logger.debug(
                 "Target path %s doesn't exist, creating it.",
                 request.target_path,
